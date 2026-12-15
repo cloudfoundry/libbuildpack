@@ -90,13 +90,21 @@ var _ = Describe("CompareVersions", func() {
 		Entry("v prefix with extra JEP 322 fields", "v21.0.12.1", "21.0.12.1"),
 	)
 
-	It("is the tie-break used by FindMatchingVersion", func() {
+	DescribeTable("is the tie-break used by FindMatchingVersion",
+		func(constraint, expected string, versions []string) {
+			ver, err := bp.FindMatchingVersion(constraint, versions)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(ver).To(Equal(expected))
+		},
 		// "21.0.12" and "21.0.12+foo" are equal according to semver; the
 		// shared comparator resolves them deterministically.
-		ver, err := bp.FindMatchingVersion("21.x", []string{"21.0.12+foo", "21.0.12"})
-		Expect(err).NotTo(HaveOccurred())
-		Expect(ver).To(Equal("21.0.12"))
-	})
+		Entry("JEP version against non-numeric build metadata", "21.x",
+			"21.0.12", []string{"21.0.12+foo", "21.0.12"}),
+		Entry("semver-equal build metadata in the blang/semver path", "1.2.x",
+			"1.2.3+b", []string{"1.2.3+b", "1.2.3+a"}),
+		Entry("semver-equal build metadata in the Masterminds/semver path", "^1.2.0",
+			"1.2.3+b", []string{"1.2.3+b", "1.2.3+a"}),
+	)
 
 	It("falls back to string comparison for unparsable versions", func() {
 		Expect(bp.CompareVersions("abc", "abd")).To(Equal(-1))
