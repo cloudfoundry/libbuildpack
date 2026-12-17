@@ -1,6 +1,8 @@
 package libbuildpack_test
 
 import (
+	"sort"
+
 	bp "github.com/cloudfoundry/libbuildpack"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -12,14 +14,15 @@ import (
 var versionOrderingCorpus = []string{
 	"1", "1.0.0", "1.2", "v1.2", "1.2.0", "1.2.3", "v1.2.3",
 	"1.2.3-alpha.9", "1.2.3-alpha.10",
+	"1.2.3-alpha.1+build", "1.2.3-alpha.2",
 	"1.27.1", "1.27.1.2", "1.27.2",
 	"3.13.0a1", "3.13.0a9", "3.13.0a10", "3.13.0rc9", "3.13.0rc10", "3.13.0",
 	"8.2.1alpha1", "8.2.1beta9", "8.2.1beta10", "8.2.1",
-	"8.0.100-preview.7.23376.3", "8.0.100",
+	"8.0.100-preview.7.23376.3", "8.0.100-preview.7.23376.3+sha", "8.0.100-preview.7.23376.4", "8.0.100",
 	"17.0.20", "17.0.20.1", "17.0.20.2", "17.0.21",
 	"21.0.9", "21.0.10",
 	"21.0.10.0.1", "21.0.10.0.10", "21.0.10.1",
-	"21.0.12", "21.0.12.0", "21.0.12+0", "21.0.12+9", "21.0.12+10",
+	"21.0.12", "21.0.12.0", "21.0.12.0+1", "21.0.12+0", "21.0.12+9", "21.0.12+10",
 	"21.0.12.1", "21.0.12.1+1", "21.0.12.1+10", "21.0.12.2+1",
 	"21.0.12+10b", "21.0.12++10", "21.0.12+-1", "v21.0.12+10",
 	"25.5.0-1371", "25.5.0",
@@ -72,8 +75,12 @@ var _ = Describe("CompareVersions", func() {
 		Entry("numbers inside a pre-release word compare numerically", "3.13.0rc9", "3.13.0rc10"),
 		Entry("numbers inside an alpha suffix compare numerically", "3.13.0a9", "3.13.0a10"),
 		Entry("numbers inside a beta suffix compare numerically", "8.2.1beta9", "8.2.1beta10"),
+		Entry("build metadata does not affect pre-release ordering", "1.2.3-alpha.1+build", "1.2.3-alpha.2"),
+		Entry("build metadata does not affect numeric pre-release ordering", "8.0.100-preview.7.23376.3+sha", "8.0.100-preview.7.23376.4"),
+		Entry("bare pre-release sorts after build metadata", "1.2.3-alpha.1+build", "1.2.3-alpha.1"),
 
 		Entry("extra zero field is significant", "21.0.12", "21.0.12.0"),
+		Entry("build number outranks explicit zero extra field", "21.0.12.0+1", "21.0.12+10"),
 	)
 
 	DescribeTable("reports equal versions",
@@ -90,7 +97,7 @@ var _ = Describe("CompareVersions", func() {
 		Entry("v prefix with extra JEP 322 fields", "v21.0.12.1", "21.0.12.1"),
 	)
 
-	DescribeTable("is the tie-break used by FindMatchingVersion",
+	DescribeTable("is the ordering used by FindMatchingVersion",
 		func(constraint, expected string, versions []string) {
 			ver, err := bp.FindMatchingVersion(constraint, versions)
 			Expect(err).NotTo(HaveOccurred())
@@ -104,7 +111,82 @@ var _ = Describe("CompareVersions", func() {
 			"1.2.3+b", []string{"1.2.3+b", "1.2.3+a"}),
 		Entry("semver-equal build metadata in the Masterminds/semver path", "^1.2.0",
 			"1.2.3+b", []string{"1.2.3+b", "1.2.3+a"}),
+		Entry("numeric pre-release words in the blang/semver path", "1.2.x",
+			"1.2.3-rc10", []string{"1.2.3-rc9", "1.2.3-rc10"}),
+		Entry("numeric pre-release words in the Masterminds/semver path", "^1.2.3-0",
+			"1.2.3-rc10", []string{"1.2.3-rc9", "1.2.3-rc10"}),
+		Entry("numeric pre-release identifiers in the blang/semver path", "1.2.x",
+			"1.2.3-alpha.10", []string{"1.2.3-alpha.9", "1.2.3-alpha.10"}),
+		Entry("numeric pre-release identifiers in the Masterminds/semver path", "^1.2.3-0",
+			"1.2.3-alpha.10", []string{"1.2.3-alpha.9", "1.2.3-alpha.10"}),
 	)
+
+	It("returns matches sorted by CompareVersions on every constraint path", func() {
+		cases := []struct {
+			constraint string
+			versions   []string
+		}{
+			{
+				// blang/semver path, natural numeric pre-release and identifier order.
+				constraint: "1.x",
+				versions: []string{
+					"1.2.3-rc9", "1.2.3-rc10",
+					"1.2.3-alpha.9", "1.2.3-alpha.10",
+					"1.2.3",
+				},
+			},
+			{
+				// blang/semver path, build metadata and combined pre-release metadata.
+				constraint: "1.x",
+				versions: []string{
+					"1.2.3+b", "1.2.3+a",
+					"1.2.3-alpha.1+build", "1.2.3-alpha.2",
+				},
+			},
+			{
+				// Masterminds/semver path with pre-release identifiers.
+				constraint: "^1.2.3-0",
+				versions: []string{
+					"1.2.3-rc9", "1.2.3-rc10",
+					"1.2.3-alpha.9", "1.2.3-alpha.10",
+					"1.2.3-alpha.1+build", "1.2.3-alpha.2",
+				},
+			},
+			{
+				// Masterminds/semver path with preview versions and build metadata.
+				constraint: "~8.0.100-0",
+				versions: []string{
+					"8.0.100-preview.7.23376.3+sha",
+					"8.0.100-preview.7.23376.3",
+					"8.0.100-preview.7.23376.4",
+				},
+			},
+			{
+				// JEP 322 numeric fields, builds and trailing zero fields.
+				constraint: "21.x",
+				versions: []string{
+					"21.0.12", "21.0.12.0", "21.0.12.0+1",
+					"21.0.12+0", "21.0.12+10", "21.0.12.1+1",
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			expected := append([]string(nil), tc.versions...)
+			sort.SliceStable(expected, func(i, j int) bool {
+				return bp.CompareVersions(expected[i], expected[j]) < 0
+			})
+
+			actual, err := bp.FindMatchingVersions(tc.constraint, tc.versions)
+			Expect(err).NotTo(HaveOccurred(), "constraint %q", tc.constraint)
+			Expect(actual).To(Equal(expected), "FindMatchingVersions wrong order for %q", tc.constraint)
+
+			best, err := bp.FindMatchingVersion(tc.constraint, tc.versions)
+			Expect(err).NotTo(HaveOccurred(), "constraint %q", tc.constraint)
+			Expect(best).To(Equal(expected[len(expected)-1]),
+				"FindMatchingVersion disagrees with CompareVersions for %q", tc.constraint)
+		}
+	})
 
 	It("falls back to string comparison for unparsable versions", func() {
 		Expect(bp.CompareVersions("abc", "abd")).To(Equal(-1))

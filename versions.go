@@ -11,23 +11,6 @@ import (
 	semver1 "github.com/blang/semver"
 )
 
-type versionWithOriginal struct {
-	original string
-	version  semver1.Version
-}
-type versionsWithOriginal []versionWithOriginal
-
-func (v versionsWithOriginal) Len() int      { return len(v) }
-func (v versionsWithOriginal) Swap(i, j int) { v[i], v[j] = v[j], v[i] }
-func (v versionsWithOriginal) Less(i, j int) bool {
-	if v[i].version.EQ(v[j].version) {
-		// Use the exported comparator for the tie-break so staging resolves
-		// the same order the dependency watchers sort by.
-		return CompareVersions(v[i].original, v[j].original) < 0
-	}
-	return v[i].version.LT(v[j].version)
-}
-
 // jep322Regex matches numeric JEP 322 style versions: any number of numeric
 // fields, optionally followed by a numeric build number, e.g. "21", "21.0.12",
 // "21.0.12.1", "21.0.10.0.1", "21.0.12+10" or "21.0.12.1+1".
@@ -93,14 +76,14 @@ func compareFieldCount(a, b []int) int {
 	return compareInts(la, lb)
 }
 
-// compareJEP322 is the tie-breaker for versions that are equal according to
-// semver. It orders two numeric JEP 322 versions by all numeric fields
+// compareJEP322 orders two numeric JEP 322 versions by all numeric fields
 // (missing fields are zero), then by numeric build number
 // (absent < +1 < +2), and finally by the number of fields beyond the third,
-// so that "1.2" equals "1.2.0" while "21.0.12" < "21.0.12.0". Other versions
-// (e.g. with non-numeric build metadata such as "21.0.12+foo") are equal to
-// each other and sort before numeric JEP 322 versions, keeping the ordering
-// transitive.
+// so that "1.2" equals "1.2.0" while "21.0.12" < "21.0.12.0". The build is
+// compared before the trailing field count, matching JEP 322's element order,
+// so "21.0.12+10" > "21.0.12.0+1". Other versions (e.g. with non-numeric
+// build metadata such as "21.0.12+foo") are equal to each other and sort
+// before numeric JEP 322 versions, keeping the ordering transitive.
 func compareJEP322(a, b string) int {
 	va, okA := parseJEP322(a)
 	vb, okB := parseJEP322(b)
@@ -140,21 +123,25 @@ func trimVersionPrefix(ver string) string {
 // numeric build number) are compared with JEP 322 ordering, so
 // "21.0.12" < "21.0.12+1" < "21.0.12.1+1". Missing fields are zero, so "1.2"
 // equals "1.2.0", while extra fields beyond the third are significant even when
-// zero, so "21.0.12" < "21.0.12.0".
+// zero, so "21.0.12" < "21.0.12.0". The build number is compared before that
+// trailing field count, so "21.0.12+10" > "21.0.12.0+1".
 //
 // Everything else falls back to permissive semver-like ordering: numeric
-// fields are compared one by one and trailing metadata is ordered as a
-// pre-release, so "3.13.0a1" and "25.5.0-1371" sort before their release while
-// "20240101_RC1" sorts before "20240101_RC2". Numbers inside metadata compare
-// numerically, so "3.13.0rc9" sorts before "3.13.0rc10".
+// fields are compared one by one, trailing metadata is split at the first "+"
+// into pre-release and build parts, and the pre-release part is ordered before
+// the release, so "3.13.0a1" and "25.5.0-1371" sort before their release while
+// "20240101_RC1" sorts before "20240101_RC2". Numbers inside the pre-release
+// part compare numerically, so "3.13.0rc9" sorts before "3.13.0rc10". Build
+// metadata only breaks ties after the pre-release part, so
+// "1.2.3-alpha.1+build" sorts before "1.2.3-alpha.2".
 //
 // An optional leading "v" is ignored, so "v21.0.12+10" equals "21.0.12+10".
 // Versions that do not start with a numeric field have no defined ordering:
 // they sort before every parseable version, and against each other as strings.
 //
-// This is the ordering used by the dependency watchers and, as the tie-break
-// for versions that are equal according to semver, by FindMatchingVersion, so
-// watcher and staging resolve versions the same way.
+// This is the ordering used by the dependency watchers and, after constraint
+// matching, by FindMatchingVersion, so watcher and staging resolve versions
+// the same way.
 func CompareVersions(a, b string) int {
 	// Trim before parsing so the optional prefix cannot change which ordering
 	// path a version takes: "v21.0.12+10" must be a JEP 322 build like
@@ -193,10 +180,21 @@ func CompareVersions(a, b string) int {
 	case looseBuild:
 		return compareInts(ja.build, jb.build)
 	case loosePrerelease:
-		return compareLoosePrerelease(va.metadata, vb.metadata)
+		if c := compareLoosePrerelease(va.prerelease, vb.prerelease); c != 0 {
+			return c
+		}
+		if c := compareBuildMetadata(va.build, vb.build); c != 0 {
+			return c
+		}
+		return compareFieldCount(va.fields, vb.fields)
 	default:
 		// Release versions that only differ in the number of fields, e.g.
-		// "21.0.12" < "21.0.12.0", while "1.2" equals "1.2.0".
+		// "21.0.12" < "21.0.12.0", while "1.2" equals "1.2.0". Build metadata
+		// is only a tie-break and a bare release sorts after one carrying it
+		// ("21.0.12+foo" < "21.0.12").
+		if c := compareBuildMetadata(va.build, vb.build); c != 0 {
+			return c
+		}
 		return compareFieldCount(va.fields, vb.fields)
 	}
 }
@@ -213,10 +211,12 @@ const (
 // CompareVersions. It accepts an optional "v" prefix, any number of numeric
 // fields and arbitrary trailing metadata, which covers versions published by
 // dependency sources that are not valid semver, e.g. "3.13.0a1",
-// "8.2.1alpha1", "1.2.3.4" and "20240101_RC1".
+// "8.2.1alpha1", "1.2.3.4" and "20240101_RC1". Trailing metadata is split at
+// the first "+" into pre-release and build parts.
 type looseVersion struct {
-	fields   []int
-	metadata string
+	fields     []int
+	prerelease string // includes the leading "-" when present
+	build      string // includes the leading "+" when present
 }
 
 var looseVersionRegex = regexp.MustCompile(`^v?(\d+(?:\.\d+)*)(.*)$`)
@@ -227,13 +227,18 @@ func parseLooseVersion(ver string) (looseVersion, bool) {
 		return looseVersion{}, false
 	}
 	parts := strings.Split(m[1], ".")
-	v := looseVersion{fields: make([]int, len(parts)), metadata: m[2]}
+	v := looseVersion{fields: make([]int, len(parts))}
 	for i, p := range parts {
 		n, err := strconv.Atoi(p)
 		if err != nil {
 			return looseVersion{}, false
 		}
 		v.fields[i] = n
+	}
+	v.prerelease = m[2]
+	if i := strings.IndexByte(v.prerelease, '+'); i >= 0 {
+		v.build = v.prerelease[i:]
+		v.prerelease = v.prerelease[:i]
 	}
 	return v, true
 }
@@ -242,7 +247,7 @@ func looseRank(jep jep322Version, isJEP bool, v looseVersion) int {
 	if isJEP && jep.build >= 0 {
 		return looseBuild
 	}
-	if v.metadata != "" {
+	if v.prerelease != "" {
 		return loosePrerelease
 	}
 	return looseRelease
@@ -354,6 +359,23 @@ func compareDigitRuns(a, b string) int {
 	return compareInts(len(a), len(b))
 }
 
+// compareBuildMetadata breaks ties between versions whose pre-release parts
+// are equal. Semver ignores build metadata for precedence; here it provides a
+// deterministic order, with a bare version sorting after one that carries
+// metadata ("21.0.12" > "21.0.12+foo"). The inputs include the leading "+".
+func compareBuildMetadata(a, b string) int {
+	if a == b {
+		return 0
+	}
+	if a == "" {
+		return 1
+	}
+	if b == "" {
+		return -1
+	}
+	return compareAlphanumeric(a, b)
+}
+
 func parseNumeric(s string) (int, bool) {
 	n, err := strconv.Atoi(s)
 	if err != nil {
@@ -423,9 +445,7 @@ func matchExactJEP322(constraint string, c jep322Version, versions []string) ([]
 	if len(matched) == 0 {
 		return []string{}, fmt.Errorf("no match found for %s in %v", constraint, versions)
 	}
-	sort.SliceStable(matched, func(i, j int) bool {
-		return CompareVersions(matched[i], matched[j]) < 0
-	})
+	sortVersions(matched)
 	return matched, nil
 }
 
@@ -453,8 +473,17 @@ func FindMatchingVersions(constraint string, versions []string) ([]string, error
 	return matchSemver2(constraint, versions)
 }
 
+// sortVersions orders matched versions with the shared comparator, so staging
+// resolves versions in the same order as the dependency watchers. The semver
+// libraries are still used to filter by constraint.
+func sortVersions(versions []string) {
+	sort.SliceStable(versions, func(i, j int) bool {
+		return CompareVersions(versions[i], versions[j]) < 0
+	})
+}
+
 func matchSemver1(constraint string, versions []string) ([]string, error) {
-	var depVersions versionsWithOriginal
+	var matched []string
 	versionConstraint, err := semver1.ParseRange(constraint)
 	if err != nil {
 		return []string{}, err
@@ -467,31 +496,20 @@ func matchSemver1(constraint string, versions []string) ([]string, error) {
 		}
 
 		if versionConstraint(depVersion) {
-			depVersions = append(depVersions, versionWithOriginal{
-				original: ver,
-				version:  depVersion,
-			})
+			matched = append(matched, ver)
 		}
 	}
 
-	if len(depVersions) != 0 {
-		sort.Sort(depVersions)
-		var vs []string
-		for _, depV := range depVersions {
-			vs = append(vs, depV.original)
-		}
-		return vs, nil
+	if len(matched) != 0 {
+		sortVersions(matched)
+		return matched, nil
 	}
 
 	return []string{}, fmt.Errorf("no match found for %s in %v", constraint, versions)
 }
 
 func matchSemver2(constraint string, versions []string) ([]string, error) {
-	type versionEntry struct {
-		original string
-		parsed   *semver2.Version
-	}
-	var depVersions []versionEntry
+	var matched []string
 	versionConstraint, err := semver2.NewConstraint(constraint)
 	if err != nil {
 		return []string{}, err
@@ -504,25 +522,13 @@ func matchSemver2(constraint string, versions []string) ([]string, error) {
 		}
 
 		if versionConstraint.Check(depVersion) {
-			depVersions = append(depVersions, versionEntry{
-				original: ver,
-				parsed:   depVersion,
-			})
+			matched = append(matched, ver)
 		}
 	}
 
-	if len(depVersions) != 0 {
-		sort.Slice(depVersions, func(i, j int) bool {
-			if depVersions[i].parsed.Equal(depVersions[j].parsed) {
-				return CompareVersions(depVersions[i].original, depVersions[j].original) < 0
-			}
-			return depVersions[i].parsed.LessThan(depVersions[j].parsed)
-		})
-		var vs []string
-		for _, e := range depVersions {
-			vs = append(vs, e.original)
-		}
-		return vs, nil
+	if len(matched) != 0 {
+		sortVersions(matched)
+		return matched, nil
 	}
 
 	return []string{}, fmt.Errorf("no match found for %s in %v", constraint, versions)
